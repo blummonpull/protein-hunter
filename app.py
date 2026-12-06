@@ -1,12 +1,19 @@
-from datetime import date
+from datetime import date, datetime, timedelta
 import streamlit as st
 import requests
 from bs4 import BeautifulSoup
 from google import genai
+from google.transit import gtfs_realtime_pb2
 
 st.set_page_config(page_title="Malmö Deal Hunter", page_icon="🥩", layout="centered")
 
 GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY", "")
+TRAFIKLAB_API_KEY = st.secrets.get("TRAFIKLAB_API_KEY", "")
+REJSEPLANEN_ACCESS_ID = st.secrets.get("REJSEPLANEN_ACCESS_ID", "")
+TRAFIKLAB_GTFS_RT_URL = st.secrets.get(
+    "TRAFIKLAB_GTFS_RT_URL",
+    "https://opendata.samtrafiken.se/gtfs-rt/skane/TripUpdates.pb",
+)
 
 STORES = {
     "Willys Malmö Mobilia (Main bulk shopping)": "https://matpriskollen.se/butiker/willys-malmo-mobilia--e4f9c9e9-21d9-43ce-9a50-20923675283d",
@@ -130,10 +137,142 @@ def get_market_indicators() -> str:
     return "\n".join(results)
 
 
-st.title("🥩 Malmö Deal Hunter")
-st.caption("Malmö LCHF & family grocery scanner + protein/Mecenat radar + Malmö diesel tracker.")
+@st.cache_data(ttl=25)
+def fetch_trafiklab_gtfs_rt(api_key: str, endpoint_url: str) -> str:
+    if not api_key:
+        return "Trafiklab API-nyckel saknas i Streamlit Secrets (TRAFIKLAB_API_KEY)."
 
-tab1, tab2, tab3 = st.tabs(["🛒 Malmö Groceries", "💪 Protein Radar", "⛽ Diesel Malmö"])
+    headers = {
+        "User-Agent": "MalmoDealHunter/1.0",
+        "Accept": "application/x-protobuf",
+    }
+    urls_to_try = [
+        f"{endpoint_url}?key={api_key}" if "?" not in endpoint_url else f"{endpoint_url}&key={api_key}",
+        endpoint_url,
+    ]
+
+    last_err = ""
+    for candidate in urls_to_try:
+        try:
+            resp = requests.get(candidate, headers=headers, timeout=8)
+            if resp.status_code == 200 and resp.content:
+                feed = gtfs_realtime_pb2.FeedMessage()
+                feed.ParseFromString(resp.content)
+
+                delayed_entries = []
+                total_updates = 0
+                for entity in feed.entity:
+                    if entity.HasField("trip_update"):
+                        total_updates += 1
+                        tu = entity.trip_update
+                        trip_id = tu.trip.trip_id or "okänd"
+                        route_id = tu.trip.route_id or "okänd"
+                        for stu in tu.stop_time_update:
+                            delay_sec = 0
+                            if stu.HasField("departure") and stu.departure.HasField("delay"):
+                                delay_sec = stu.departure.delay
+                            elif stu.HasField("arrival") and stu.arrival.HasField("delay"):
+                                delay_sec = stu.arrival.delay
+
+                            if abs(delay_sec) >= 60:
+                                delayed_entries.append({
+                                    "trip_id": trip_id,
+                                    "route_id": route_id,
+                                    "stop_id": stu.stop_id or "okänd",
+                                    "delay_min": round(delay_sec / 60.0, 1),
+                                })
+
+                ge_20 = [d for d in delayed_entries if d["delay_min"] >= 20]
+                lines = [
+                    f"Trafiklab GTFS-RT aktivt (totalt {total_updates} trip_updates, {len(delayed_entries)} avvikelser >= 1 min, {len(ge_20)} förseningar >= 20 min).",
+                ]
+                for item in delayed_entries[:35]:
+                    lines.append(
+                        f"- Linje/Route: {item['route_id']} | Trip: {item['trip_id']} | Stopp: {item['stop_id']} | Försening: {item['delay_min']:+.1f} min"
+                    )
+                if not delayed_entries:
+                    lines.append("- Inga större förseningar (>= 1 min) rapporterade i det aktuella utdraget.")
+                return "\n".join(lines)
+            last_err = f"HTTP {resp.status_code}"
+        except Exception as e:
+            last_err = str(e)
+
+    return f"Kunde inte läsa Trafiklab GTFS-RT ({last_err}). Kontrollera nyckel och endpoint i Secrets."
+
+
+@st.cache_data(ttl=25)
+def fetch_rejseplanen_departures(access_id: str, stop_ext_id: str, label: str) -> str:
+    if not access_id:
+        return f"{label}: REJSEPLANEN_ACCESS_ID saknas ännu i Secrets (använder estimat/referensspår)."
+
+    now_dt = datetime.now()
+    date_str = now_dt.strftime("%Y-%m-%d")
+    time_str = now_dt.strftime("%H:%M")
+
+    url = "https://www.rejseplanen.dk/api/departureBoard"
+    params = {
+        "accessId": access_id,
+        "id": stop_ext_id,
+        "date": date_str,
+        "time": time_str,
+        "format": "json",
+    }
+    try:
+        resp = requests.get(url, params=params, timeout=8)
+        if resp.status_code != 200:
+            return f"{label}: Rejseplanen svarade med HTTP {resp.status_code}."
+        data = resp.json()
+        dep_list = data.get("Departure", [])
+        if not dep_list:
+            return f"{label}: Inga avgångar returnerades."
+
+        lines = [f"{label} (nästa avgångar från {time_str}):"]
+        for d in dep_list[:10]:
+            name = d.get("name", "Tåg/Buss")
+            direction = d.get("direction", "")
+            sched_time = d.get("time", "")
+            rt_time = d.get("rtTime", "")
+            track = d.get("rtTrack") or d.get("track") or "spår ej angivet"
+            rt_info = f" -> realtid {rt_time}" if rt_time else ""
+            lines.append(f"- {name} mot {direction} | Plan: {sched_time}{rt_info} | Spår/Läge: {track}")
+        return "\n".join(lines)
+    except Exception as e:
+        return f"{label}: Fel vid anrop till Rejseplanen ({e})."
+
+
+@st.cache_data(ttl=600)
+def get_bike_weather() -> str:
+    # Malmö (~55.59, 13.00) & Bagsværd (~55.76, 12.45) via Open-Meteo
+    places = {
+        "Malmö (Köpenhamnsvägen -> Triangeln)": (55.59, 13.00),
+        "Bagsværd (Station -> Novo Nordisk 6B)": (55.76, 12.45),
+    }
+    out = []
+    for name, (lat, lon) in places.items():
+        try:
+            url = (
+                f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+                "¤t=temperature_2m,precipitation,wind_speed_10m,wind_direction_10m"
+            )
+            r = requests.get(url, timeout=6).json().get("current", {})
+            temp = r.get("temperature_2m", "?")
+            precip = r.get("precipitation", 0)
+            wind = r.get("wind_speed_10m", "?")
+            out.append(f"- {name}: {temp}°C | Nederbörd: {precip} mm | Vind: {wind} m/s")
+        except Exception as e:
+            out.append(f"- {name}: Väder kunde inte hämtas ({e})")
+    return "\n".join(out)
+
+
+st.title("🥩 Malmö Deal Hunter")
+st.caption("Malmö LCHF & family grocery scanner + protein/Mecenat radar + Malmö diesel tracker + Malmö–Bagsværd commute.")
+
+tab1, tab2, tab3, tab4 = st.tabs([
+    "🛒 Malmö Groceries",
+    "💪 Protein Radar",
+    "⛽ Diesel Malmö",
+    "🚆 Pendling",
+])
 
 with tab1:
     st.caption("Scans your 8 Malmö stores for animal protein/fat value + your exact family watchlist.")
@@ -347,3 +486,98 @@ with tab3:
     if "diesel_result" in st.session_state:
         st.markdown("---")
         st.markdown(st.session_state["diesel_result"])
+
+with tab4:
+    st.subheader("Pendling: Malmö / Triangeln ↔ Østerport / CPH C ↔ Bagsværd")
+    st.caption("Förseningar, spår, Østerport/CPH C-byte, 20+ minuters ersättningskoll, punka-läge (buss 250S) & cykelväder.")
+
+    col_r1, col_r2 = st.columns(2)
+    with col_r1:
+        direction_mode = st.radio(
+            "Riktning just nu:",
+            options=[
+                "Morgon: Köpenhamnsvägen 42B -> Triangeln -> CPH C/Østerport -> Bagsværd -> Novo Nordisk 6B",
+                "Hemresa: Novo Nordisk 6B -> Bagsværd -> Østerport / CPH C -> Triangeln -> Köpenhamnsvägen 42B",
+            ],
+        )
+    with col_r2:
+        transfer_min = st.slider(
+            "Minsta bytestid på perrong (min):",
+            min_value=1,
+            max_value=8,
+            value=1,
+            help="1 min när du springer upp för rulltrappan på Østerport (B-tåg spår 9-10, Øresundståg spår 5-8).",
+        )
+        bagsvaerd_flat_tire = st.checkbox(
+            "🚲 Punka på Bagsværd-cykeln -> Använd buss 250S i stället för 7-min cykel",
+            value=False,
+        )
+
+    include_bike_weather = st.checkbox("🌤️ Ta med cykelväder (Malmö & Bagsværd)", value=True)
+    extra_commute_note = st.text_input(
+        "Extra notering (valfritt):",
+        placeholder="t.ex. ska med ett visst tåg eller vill ha bra sittplats i Øresundståget...",
+    )
+
+    if st.button("🚆 Kolla tåg, spår & 20-minutersförseningar", type="primary", use_container_width=True):
+        if not GEMINI_API_KEY:
+            st.error("API key missing! Add GEMINI_API_KEY under Settings -> Secrets in Streamlit.")
+        else:
+            with st.spinner("Hämtar realtidsdata för tåg, spår & ersättningslarm..."):
+                tl_data = fetch_trafiklab_gtfs_rt(TRAFIKLAB_API_KEY, TRAFIKLAB_GTFS_RT_URL)
+                rp_oesterport = fetch_rejseplanen_departures(
+                    REJSEPLANEN_ACCESS_ID, "8600807", "Østerport st."
+                )
+                rp_cph = fetch_rejseplanen_departures(
+                    REJSEPLANEN_ACCESS_ID, "8600626", "København H (CPH C)"
+                )
+                rp_bagsvaerd = fetch_rejseplanen_departures(
+                    REJSEPLANEN_ACCESS_ID, "8600612", "Bagsværd st."
+                )
+                weather_data = get_bike_weather() if include_bike_weather else "Väderkoll avstängd."
+
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+                bike_to_triangeln_start = (datetime.now() - timedelta(minutes=10)).strftime("%H:%M")
+
+                client = genai.Client(api_key=GEMINI_API_KEY)
+                commute_prompt = f"""
+                Du är en skarp pendlingsassistent för en pendlare som åker mellan Malmö och Bagsværd.
+                Aktuell tid: {now_str}.
+
+                PENDLINGSPROFIL:
+                - Bor i Malmö på Köpenhamnsvägen 42B -> cyklar ca 10 min till Triangeln (om man cyklar nu för ett tåg som går om ~10 min, motsvarar det cykelstart ca {bike_to_triangeln_start}).
+                - Tar tåg från Triangeln och byter i CPH C (København H) eller Østerport.
+                - Från Østerport tas normalt S-tåg linje B till Bagsværd, och därifrån cyklar man ca 7 min till Novo Nordisk byggnad 6B (om man inte har punka och tar buss 250S).
+                - På hemvägen tas B-tåg till Østerport (ofta spår 9-10) där man vill veta om man hinner tajma Öresundståget (ofta spår 6-8, ibland 5; vid ankomst från Sverige/CPH C ofta spår 1-3) för att få en bra plats, alternativt tar spår i CPH C om bytet blir för snävt.
+                - Användarens angivna minsta bytestid på perrong (vid spurt/rulltrappa): {transfer_min} minut(er).
+                - Bagsværd-cykel punka-läge aktivt: {"JA - prioritera buss 250S mellan Bagsværd st. och Novo Nordisk 6B" if bagsvaerd_flat_tire else "NEJ - normal 7-min cykel mellan Bagsværd st. och Novo Nordisk 6B"}.
+                - Vald riktning: {direction_mode}
+                - Extra notering: "{extra_commute_note}"
+
+                REALTIDSDATA FRÅN TRAFIKLAB (GTFS-RT):
+                {tl_data}
+
+                REALTIDSDATA FRÅN REJSEPLANEN:
+                {rp_oesterport}
+                {rp_cph}
+                {rp_bagsvaerd}
+
+                CYKELVÄDER:
+                {weather_data}
+
+                Svara kort, tydligt och mobilanpassat på svenska med exakt dessa 4 delar:
+                1. **Nästa tåg, försening & spår (din rutt):** Visa aktuell status för vald riktning, cykelstart/bytestid ({transfer_min} min) och tydligt råd på hemvägen om man hinner kliva på Øresundståget på Østerport för bra plats eller om det är bättre att ta spår i CPH C. Markera tydligt om någon del bygger på fallback/referensspår eftersom API-nyckel saknas eller inte returnerade live-spår.
+                2. **20+ minuters ersättningsbevakare (Malmö C ↔ Østerport):** Lista alla tåg i båda riktningarna mellan Malmö C och Østerport som har **≥ 20 minuters försening** (eller är inställda) utifrån live-datan. Om inga syns i live-flödet just nu, skriv det tydligt och förklara hur användaren ser underlag för ersättning.
+                3. **Bagsværd ↔ Novo Nordisk 6B (Cykel vs. Buss 250S):** Ge besked om 7-minuterscykeln eller buss 250S utifrån punka-läget ({'PÅ' if bagsvaerd_flat_tire else 'AV'}) och aktuella buss-/väderuppgifter.
+                4. **Cykelväder:** Kort lägesbild för Malmö och Bagsværd om aktiverat.
+                """
+
+                commute_resp = client.models.generate_content(
+                    model="gemini-3.5-flash-lite",
+                    contents=commute_prompt,
+                )
+                st.session_state["commute_result"] = commute_resp.text
+
+    if "commute_result" in st.session_state:
+        st.markdown("---")
+        st.markdown(st.session_state["commute_result"])
