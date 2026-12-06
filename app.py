@@ -114,7 +114,7 @@ if st.button("🔍 Scan this week's Malmö deals", type="primary", use_container
             Write the entire response in clear, mobile-friendly English.
             """
             
-            response = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+            response = client.models.generate_content(model="gemini-2.5-flash-lite", contents=prompt)
             st.session_state["result"] = response.text
 
 if "result" in st.session_state:
