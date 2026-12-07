@@ -68,11 +68,11 @@ MECENAT_SOURCES = {
 }
 
 DIESEL_SOURCES = {
-    "Nyheter idag (Google News RSS - Omni/SVT/TT)": "https://news.google.com/rss/search?q=dieselpris+when:1d&hl=sv&gl=SE&ceid=SE:sv",
-    "Bensinpriser.nu Diesel Malmö (Live-rapporter)": "https://bensinpriser.nu/stationer/diesel/skane-lan/malmo",
-    "OKQ8 Drivmedelspriser (Officiellt listpris)": "https://www.okq8.se/pa-stationen/drivmedel/drivmedelspriser/",
-    "Circle K Drivmedelspriser (Officiellt listpris)": "https://www.circlek.se/drivmedel/drivmedelspriser",
-    "St1 Drivmedelspriser (Officiellt listpris)": "https://www.st1.se/drivmedelspriser",
+    "Dagens riktpris & nyheter (Google News RSS)": "https://news.google.com/rss/search?q=dieselpris+OR+OKQ8+OR+%22Circle+K%22+diesel+when:2d&hl=sv&gl=SE&ceid=SE:sv",
+    "Bensinpriser.nu Malmö Diesel": "https://bensinpriser.nu/stationer/diesel/skane-lan/malmo",
+    "Bensinpriser.nu Skåne Diesel": "https://bensinpriser.nu/stationer/diesel/skane-lan",
+    "Drivmedelspriser.nu Diesel": "https://www.drivmedelspriser.nu/diesel/",
+    "IG London Gas Oil (Spec & Pris)": "https://www.ig.com/en/commodities/markets-commodities/london-gas-oil",
 }
 
 TAX_EVENTS_2027 = """
@@ -85,7 +85,11 @@ KÄNDA SVENSKA DRIVMEDELSSKATTEDATUM (2027):
 
 
 def scrape_url(url: str, max_lines: int = 800) -> str:
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "sv-SE,sv;q=0.9,en;q=0.8",
+    }
     try:
         response = requests.get(url, headers=headers, timeout=10)
         soup = BeautifulSoup(response.text, "html.parser")
@@ -96,44 +100,46 @@ def scrape_url(url: str, max_lines: int = 800) -> str:
 
 
 def get_market_indicators() -> str:
+    # IG London Gas Oil följer ICE Low Sulphur Gasoil (LGO=F) / ULSD Gasoil-motsvarighet (HO=F)
     tickers = {
-        "London Gasoil (ICE Futures)": "LGO=F",
-        "Brent Råolja": "BZ=F",
-        "USD/SEK Växelkurs": "SEK=X",
+        "London Gasoil / ICE Gasoil (IG-motsvarighet)": ["LGO=F", "HO=F"],
+        "Brent Råolja": ["BZ=F"],
+        "USD/SEK Växelkurs": ["SEK=X"],
     }
     headers = {"User-Agent": "Mozilla/5.0"}
     results = []
-    for label, symbol in tickers.items():
-        try:
-            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range=5d"
-            r = requests.get(url, headers=headers, timeout=8).json()
-            result_obj = r["chart"]["result"][0]
-            meta = result_obj.get("meta", {})
-            closes = [
-                c for c in result_obj.get("indicators", {}).get("quote", [{}])[0].get("close", [])
-                if c is not None
-            ]
+    for label, symbols in tickers.items():
+        fetched = False
+        for symbol in symbols:
+            try:
+                url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range=5d"
+                r = requests.get(url, headers=headers, timeout=8).json()
+                result_obj = r["chart"]["result"][0]
+                meta = result_obj.get("meta", {})
+                closes = [
+                    c for c in result_obj.get("indicators", {}).get("quote", [{}])[0].get("close", [])
+                    if c is not None
+                ]
 
-            price = meta.get("regularMarketPrice") or (closes[-1] if closes else None)
-            prev_close = meta.get("chartPreviousClose") or (closes[-2] if len(closes) >= 2 else None)
+                price = meta.get("regularMarketPrice") or (closes[-1] if closes else None)
+                prev_close = meta.get("chartPreviousClose") or (closes[-2] if len(closes) >= 2 else None)
 
-            parts = []
-            if price is not None:
-                parts.append(f"Senast: {price:.2f}")
-            if price is not None and prev_close:
-                pct_1d = ((price - prev_close) / prev_close) * 100
-                parts.append(f"1-dag: {pct_1d:+.2f}%")
-            if price is not None and len(closes) >= 4 and closes[-4]:
-                ref_3d = closes[-4]
-                pct_3d = ((price - ref_3d) / ref_3d) * 100
-                parts.append(f"3-dagars trend: {pct_3d:+.2f}% (från {ref_3d:.2f})")
-
-            if parts:
-                results.append(f"- {label} ({symbol}): " + " | ".join(parts))
-            else:
-                results.append(f"- {label} ({symbol}): Ingen prisdata tillgänglig")
-        except Exception as e:
-            results.append(f"- {label} ({symbol}): Kunde inte hämtas ({e})")
+                if price is not None:
+                    parts = [f"Senast ({symbol}): {price:.2f}"]
+                    if prev_close:
+                        pct_1d = ((price - prev_close) / prev_close) * 100
+                        parts.append(f"1-dag: {pct_1d:+.2f}%")
+                    if len(closes) >= 4 and closes[-4]:
+                        ref_3d = closes[-4]
+                        pct_3d = ((price - ref_3d) / ref_3d) * 100
+                        parts.append(f"3-dagars trend: {pct_3d:+.2f}% (från {ref_3d:.2f})")
+                    results.append(f"- {label}: " + " | ".join(parts))
+                    fetched = True
+                    break
+            except Exception:
+                continue
+        if not fetched:
+            results.append(f"- {label}: Kunde inte hämtas via Yahoo ({', '.join(symbols)})")
     return "\n".join(results)
 
 
@@ -242,7 +248,6 @@ def fetch_rejseplanen_departures(access_id: str, stop_ext_id: str, label: str) -
 
 @st.cache_data(ttl=600)
 def get_bike_weather() -> str:
-    # Malmö (~55.59, 13.00) & Bagsværd (~55.76, 12.45) via Open-Meteo
     places = {
         "Malmö (Köpenhamnsvägen -> Triangeln)": (55.59, 13.00),
         "Bagsværd (Station -> Novo Nordisk 6B)": (55.76, 12.45),
@@ -434,16 +439,26 @@ with tab2:
 
 with tab3:
     st.subheader("Dieselpriser i Malmö (Intradag & Trend)")
-    st.caption("Kollar dagens nyheter, färska Malmö-rapporter, 1-dag & 3-dagars råvarutrend, skattedatum 2027 samt era medlemsrabatter.")
+    st.caption("Följer London Gasoil (IG-motsvarighet), Brent, USD/SEK, nyhetslarm samt era mackar i Malmö.")
 
-    okq8_discount = st.number_input("Er OKQ8 medlemsrabatt (öre/liter):", min_value=0, max_value=100, value=15, step=5)
-    ck_discount = st.number_input("Er Circle K medlemsrabatt (öre/liter):", min_value=0, max_value=100, value=15, step=5)
+    col_d1, col_d2 = st.columns(2)
+    with col_d1:
+        okq8_discount = st.number_input("OKQ8 medlemsrabatt (öre/l):", min_value=0, max_value=100, value=15, step=5)
+        ck_discount = st.number_input("Circle K medlemsrabatt (öre/l):", min_value=0, max_value=100, value=15, step=5)
+    with col_d2:
+        manual_ref_price = st.number_input(
+            "Valfritt: Dagens skylt-/listpris (kr/l, 0 = hämta auto):",
+            min_value=0.0,
+            max_value=40.0,
+            value=0.0,
+            step=0.05,
+        )
 
-    if st.button("⛽ Kolla färskt dieselpris & trend", type="primary", use_container_width=True):
+    if st.button("⛽ Kolla färskt dieselpris & London Gasoil", type="primary", use_container_width=True):
         if not GEMINI_API_KEY:
             st.error("API key missing! Add GEMINI_API_KEY under Settings -> Secrets in Streamlit.")
         else:
-            with st.spinner("Hämtar dieselpriser, nyheter, marknadstrend & skattedatum..."):
+            with st.spinner("Hämtar London Gasoil (IG), dieselpriser & skattedatum..."):
                 diesel_chunks = []
                 for name, url in DIESEL_SOURCES.items():
                     text = scrape_url(url, max_lines=500)
@@ -457,24 +472,26 @@ with tab3:
                 Du hjälper en dieselbilist i Malmö (217 71 Erikslust) att avgöra var och när det är bäst att tanka just nu.
                 DAGENS DATUM: {today_str}
 
-                Användarens mackar & rabatter:
-                - **OKQ8 vid Lidl Erikslust (Tessins väg):** Huvudmack. Dra av **{okq8_discount} öre/liter** ({okq8_discount/100:.2f} kr/l) från OKQ8:s bemannade pris/listpris.
-                - **Circle K (Malmö):** Sekundär mack. Dra av **{ck_discount} öre/liter** ({ck_discount/100:.2f} kr/l) från Circle K:s bemannade pris/listpris.
-                - **St1 (samt ev. Ingo):** Obemannade automatstationer med nettopris direkt vid pump (ingen extra öresrabatt).
+                MANUELLT INMATAT SKYLT-/LISTPRIS FRÅN ANVÄNDAREN: {manual_ref_price:.2f} kr/l (om > 0.00, använd detta som baspris om webbskrapningen saknar siffra!).
+
+                ANVÄNDARENS EXAKTA MACKAR I MALMÖ & RABATTER:
+                1. **OKQ8 Erikslust (Tessins väg 18, vid Lidl):** Bemannad station (huvudmack). Dra av **{okq8_discount} öre/l** ({okq8_discount/100:.2f} kr/l) från bemannat list-/pumppris.
+                2. **Circle K Malmö (bemannade stationer: t.ex. Köpenhamnsvägen/Erikslust, Pildammsvägen, Limhamn):** Bemannad station. Dra av **{ck_discount} öre/l** ({ck_discount/100:.2f} kr/l) från bemannat list-/pumppris. *(Obs: Circle K Automat som Bulltofta/Värnhem har redan nettopris utan extra öresrabatt.)*
+                3. **St1 Malmö (obemannade automater: t.ex. Limhamnsvägen/Erikslust, Fågelbacksgatan/Kronprinsen, Nobelvägen):** Obemannad automatstation med nettopris direkt vid pump (0 öre extra rabatt, men ofta lägre listpris än bemannat).
 
                 {TAX_EVENTS_2027}
 
-                MARKNADSINDIKATORER (London Gasoil + Brent + USD/SEK):
+                MARKNADSINDIKATORER (IG London Gasoil-motsvarighet + Brent + USD/SEK):
                 {market_data}
 
                 Skrapad pris- och nyhetsdata:
                 {chr(10).join(diesel_chunks)}
 
                 Svara kort, tydligt och mobilanpassat på svenska med:
-                1. **Skatte- & nyhetsvarning:** Jämför {today_str} med skattedatumen och dagens nyhets-RSS (Omni/TT/SVT m.fl.). Varna tydligt om det är 14 dagar eller mindre kvar till en skattehöjning (t.ex. före 2027-01-01) eller 7 dagar eller mindre kvar till en eventuell sänkning, och lyft dagens prishöjningar/sänkningar om de syns i nyheterna.
-                2. **Er jämförelse (OKQ8 Erikslust vs. Circle K vs. St1):** Tabell med Kedja/Station | List-/Pumppris | Er rabatt | **Ert nettopris (kr/l)** | Tidsstämpel / Status.
-                3. **Färska Malmö-rapporter & topp 3 lägsta priser:** Lista mackar i Malmö som verkar ha uppdaterats idag/senaste dygnet (flagga om data är äldre än 24h).
-                4. **Tanka nu eller avvakta? (1-dag + 3-dagars trend):** Väg samman 1-dag och 3-dagars trend för London Gasoil + USD/SEK samt skattedatum och ge en tydlig rekommendation.
+                1. **Skatte- & nyhetsvarning:** Jämför {today_str} med skattedatumen och nyhets-RSS (Omni/TT/SVT m.fl.).
+                2. **Er jämförelse (konkreta Malmö-mackar):** Tabell med Station i Malmö | Typ (Bemannad/Automat) | List-/Pumppris | Er rabatt | **Ert nettopris (kr/l)**. Leta noga i nyhets-RSS och Drivmedelspriser.nu/Bensinpriser.nu efter dagens rekommenderade dieselpris (t.ex. 23,xx kr/l) så att tabellen fylls med riktiga siffror om det finns i texten!
+                3. **Färska Malmö-rapporter (Bensinpriser.nu / Drivmedelspriser.nu):** Lista konkreta stationer i Malmö som syns i underlaget.
+                4. **Tanka nu eller avvakta? (London Gasoil / IG-motsvarighet + Brent + USD/SEK):** Visa ALLTID **London Gasoil / Gasoil-motsvarighet** först (1-dag + 3-dagars trend), följt av Brent och USD/SEK, och ge en tydlig rekommendation.
                 """
 
                 diesel_resp = client.models.generate_content(
